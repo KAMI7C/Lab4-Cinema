@@ -1,51 +1,95 @@
 package Lab1_Cinema;
 
 import Lab1_Cinema.repository.InMemoryTicketRepository;
-import Lab1_Cinema.repository.TicketRepository;
 import Lab1_Cinema.service.TicketService;
 import io.micrometer.prometheus.PrometheusConfig;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.util.Random;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class Main {
+    private static final Logger log = LoggerFactory.getLogger(Main.class);
+
     public static void main(String[] args) throws Exception {
-        // 1. Создаем реестр Prometheus
-        PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
-
-        // 2. Инициализируем зависимости
-        TicketRepository repository = new InMemoryTicketRepository();
-        TicketService service = new TicketService(repository, registry);
-
-        // 3. Запускаем HTTP-сервер для метрик
-        MetricsServer.start(registry);
-
-        System.out.println("--- Приложение запущено. Начинаем имитацию покупок билетов ---");
-
-        Random random = new Random();
-        int seatCounter = 1;
-
-        // 4. Бесконечный цикл для демонстрации работы (пока ты не нажмешь Stop)
-        while (true) {
+        try {
+            String path = System.getProperty("app.config", System.getenv("APP_CONFIG"));
+            ApplicationConfig config = ApplicationConfig.load(Path.of(
+                    path == null || path.isBlank() ? "config/dev.properties" : path));
+            log.info("Configuration loaded: environment={}, capacity={}, holdMinutes={}",
+                    config.environment(), config.capacity(), config.holdMinutes());
+            String key = System.getenv("CINEMA_CANCEL_KEY");
+            PrometheusMeterRegistry registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
             try {
-                int sessionId = random.nextInt(1, 4); // случайный сеанс от 1 до 3
-
-                // Делаем вид, что пользователь пытается купить билет
-                service.buyTicket(sessionId, seatCounter);
-
-                // Иногда (каждый 3-й раз) пытаемся купить уже занятое место, чтобы вызвать ошибку (WARN)
-                if (seatCounter % 3 == 0) {
-                    service.buyTicket(sessionId, seatCounter);
+                if (args.length == 0) {
+                    verify(config, registry, key);
+                } else if (args.length == 1 && "--metrics".equals(args[0])) {
+                    monitor(config, registry, key);
+                } else {
+                    throw new IllegalArgumentException("Supported argument: --metrics");
                 }
-
-                seatCounter++;
-
-                // Ждем 5 секунд перед следующей покупкой
-                Thread.sleep(5000);
-
-            } catch (Exception e) {
-                // Если место занято, просто идем дальше, чтобы программа не падала
+            } finally {
+                registry.close();
             }
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            log.error("Startup or verification failed: {}", e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static void verify(ApplicationConfig config, PrometheusMeterRegistry registry, String key) {
+        Instant start = Instant.now();
+        AtomicReference<Instant> time = new AtomicReference<>(start);
+        TicketService service = new TicketService(new InMemoryTicketRepository(), registry, config, time::get, key);
+        Instant expires = service.reserveSeat(1, config.capacity());
+        if (!expires.equals(start.plus(Duration.ofMinutes(config.holdMinutes())))) {
+            throw new IllegalStateException("Reservation expiry differs from configured hold time");
+        }
+        try {
+            service.reserveSeat(1, config.capacity() + 1);
+            throw new IllegalStateException("Reservation beyond capacity was accepted");
+        } catch (IllegalArgumentException e) {
+            log.info("Capacity check passed: {}", e.getMessage());
+        }
+
+        time.set(expires.minusMillis(1));
+        try {
+            service.reserveSeat(1, config.capacity());
+            throw new IllegalStateException("Seat was available before expiry");
+        } catch (IllegalArgumentException e) {
+            log.info("Seat remained held until the configured expiry");
+        }
+        time.set(expires);
+        service.reserveSeat(1, config.capacity());
+        if (key != null && !key.isBlank()) {
+            if (service.cancelReservation(1, config.capacity(), "") ||
+                    !service.cancelReservation(1, config.capacity(), key)) {
+                throw new IllegalStateException("Cancellation authorization failed");
+            }
+            service.reserveSeat(1, config.capacity());
+            log.info("Cancellation credential verified");
+        }
+        log.info("SMOKE_OK environment={} capacity={} holdMinutes={}",
+                config.environment(), config.capacity(), config.holdMinutes());
+    }
+
+    private static void monitor(ApplicationConfig config, PrometheusMeterRegistry registry, String key)
+            throws Exception {
+        TicketService service = new TicketService(new InMemoryTicketRepository(), registry, config, Instant::now, key);
+        MetricsServer.start(registry);
+        int seat = 1;
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                service.buyTicket(1, seat);
+            } catch (IllegalArgumentException e) {
+                log.debug("Purchase rejected: {}", e.getMessage());
+            }
+            seat = seat % config.capacity() + 1;
+            Thread.sleep(3_000);
         }
     }
 }
